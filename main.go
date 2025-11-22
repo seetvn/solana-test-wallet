@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gagliardetto/solana-go"
@@ -25,14 +26,33 @@ import (
 var client = rpc.New(rpc.DevNet_RPC)
 var transactions []*Transaction
 var accountTransactions = make(map[string][]*Transaction)
+var exchangeRateCache float64
+
+// concurrency primitives
+var exchangeRateMutex = &sync.RWMutex{}
 
 func main() {
+
+	// Start background goroutine to refresh exchange rate every 10 seconds.
+	// the background goroutine updates and all other other handlers read
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+
+		// Initial fetch
+		_, _ = getExchangeRate(context.Background())
+
+		for range ticker.C {
+			_, _ = getExchangeRate(context.Background())
+		}
+	}()
+
 	r := gin.Default()
-	r.POST("/init", handleInit)                  //implemented
-	r.POST("/exchange_rate", handleExchangeRate) //	implemented
-	r.POST("/balance", handleBalance)            // implemented
-	r.POST("/send", handleSend)                  // implemented
-	r.POST("/transactions", handleTransactions)  // implemented
+	r.POST("/init", handleInit)
+	r.POST("/exchange_rate", handleExchangeRate)
+	r.POST("/balance", handleBalance)
+	r.POST("/send", handleSend)
+	r.POST("/transactions", handleTransactions)
 	r.Run()
 }
 
@@ -60,23 +80,28 @@ func handleInit(c *gin.Context) {
 }
 
 func handleExchangeRate(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-	defer cancel()
 	// 1 - get exchange rate
-	rate, err := getExchangeRate(ctx)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			c.JSON(http.StatusGatewayTimeout, ExchangeRateResponse{Error: "request timed out"})
-			return
-		}
-		c.JSON(http.StatusBadGateway, ExchangeRateResponse{Error: "failed to fetch price"})
+	// - - critical region : acquire read lock  - -
+	exchangeRateMutex.RLock()
+	rate := exchangeRateCache
+	if rate == 0 {
+		//TODO : handle error better -> refetch?
+		exchangeRateMutex.RUnlock()
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "exchange rate not available"})
 		return
 	}
+	exchangeRateMutex.RUnlock()
+	// -- end of critical region --
+
 	// 2 - return response
 	c.JSON(http.StatusOK, ExchangeRateResponse{SolEur: rate})
 }
 
 func getExchangeRate(ctx context.Context) (float64, error) {
+
+	// fetch exchange rate from Kraken API
+
+	fmt.Println(" 🪙🪙fetching exchange rate 🪙🪙")
 
 	// set up the request
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.kraken.com/0/public/Ticker?pair=SOLEUR", nil)
@@ -122,6 +147,11 @@ func getExchangeRate(ctx context.Context) (float64, error) {
 			if err != nil {
 				return 0, fmt.Errorf("invalid float: %w", err)
 			}
+			//  -- critical region : refresh cache --
+			exchangeRateMutex.Lock()
+			exchangeRateCache = f
+			exchangeRateMutex.Unlock()
+			// -- end of critical region --
 			return f, nil
 		}
 	}
@@ -178,11 +208,14 @@ func handleBalance(c *gin.Context) {
 		return
 	}
 	// 2 - get exchange rate for conversion
-	rate, err := getExchangeRate(c.Request.Context())
-	if err != nil {
-		c.JSON(http.StatusBadGateway, ErrorResponse{Error: "failed to get exchange rate for lamports to EUR conversion"})
+	exchangeRateMutex.RLock()
+	rate := exchangeRateCache
+	if rate == 0 {
+		exchangeRateMutex.RUnlock()
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "handleBalance : exchange rate not available"})
 		return
 	}
+	exchangeRateMutex.RUnlock()
 
 	// 3 - convert lamports to EUR string
 	eurBalance := lamportsToEUR(int64(balance), rate)
@@ -270,12 +303,16 @@ func handleSend(c *gin.Context) {
 	}
 
 	// ---- 2. Convert EUR to SOL ----
-	rate, err := getExchangeRate(c.Request.Context())
-	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "failed to convert: could not get exchange rate"})
+	// -- critical region : acquire read lock to get exchange rate --
+	exchangeRateMutex.RLock()
+	rate := exchangeRateCache
+	if rate == 0 {
+		exchangeRateMutex.RUnlock()
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "handleSend : exchange rate not available"})
 		return
 	}
-	log.Println(" Before sending : Exchange rate for EUR to SOL:", rate)
+	exchangeRateMutex.RUnlock()
+	// -- end of critical region --
 
 	convertedSols, err := eurToSol(req.Amount, rate) //changes EUR string to lamports
 	if err != nil {
@@ -639,10 +676,15 @@ func convertToLocalModel(pub solana.PublicKey, sig *rpc.TransactionSignature, tx
 	default:
 		created = time.Now().UTC()
 	}
-	currentRate, err := getExchangeRate(context.Background())
-	if err != nil {
-		return nil, fmt.Errorf("failed to get current exchange rate: %w", err)
+	// -- critical region : acquire read lock to get exchange rate --
+	exchangeRateMutex.RLock()
+	currentRate := exchangeRateCache
+	if currentRate == 0 {
+		exchangeRateMutex.RUnlock()
+		return nil, fmt.Errorf(" converting transaction error : exchange rate not available")
 	}
+	exchangeRateMutex.RUnlock()
+	// -- end of critical region --
 
 	return &Transaction{
 		Created: created,
