@@ -30,6 +30,7 @@ var exchangeRateCache float64
 
 // concurrency primitives
 var exchangeRateMutex = &sync.RWMutex{}
+var accountLocks sync.Map // map[string]*sync.Mutex
 
 func main() {
 
@@ -502,12 +503,18 @@ func handleTransactions(c *gin.Context) {
 	}
 
 	// 3 - merge fetched transactions into cache
-	if !exists {
-		accountTransactions[reqPublicKey] = fetchedTransactions
-	} else {
-		// append new transactions to existing cache
-		// they are already sorted since signatures were fetched in chronological order i.e. newest first
-		accountTransactions[reqPublicKey] = append(accountTransactions[reqPublicKey], transactionsForAccount...)
+	{
+		// acquire lock for this account to update its transactions
+		lock := getLockForPub(reqPublicKey)
+		lock.Lock()
+		defer lock.Unlock() // defer here because operation scope is larger
+		if !exists {
+			accountTransactions[reqPublicKey] = fetchedTransactions
+		} else {
+			// append new transactions to existing cache
+			// they are already sorted since signatures were fetched in chronological order i.e. newest first
+			accountTransactions[reqPublicKey] = append(accountTransactions[reqPublicKey], transactionsForAccount...)
+		}
 	}
 	log.Println(" ✅ ✅ Cached transactions for account", reqPublicKey, ": now has", len(accountTransactions[reqPublicKey]), "transactions ✅ ✅ ")
 	// 4 - return all transactions
@@ -694,13 +701,25 @@ func convertToLocalModel(pub solana.PublicKey, sig *rpc.TransactionSignature, tx
 		Signature:    sig.Signature.String(),
 	}, nil
 }
+
+func getLockForPub(pub string) *sync.Mutex {
+	lockIface, _ := accountLocks.LoadOrStore(pub, &sync.Mutex{})
+	return lockIface.(*sync.Mutex)
+}
+
 func insertTransactionSorted(pub string, tx *Transaction) {
 
 	// insert transaction into account, placing it in correct chronological order (newest first)
 
 	log.Println(" 📑📑Inserting transaction for account", pub, " 📑 📑")
+	lock := getLockForPub(pub)
+	// acquire lock for this account to update its transactions
+	lock.Lock()
+	// defer here because operation scope is larger : whole code block needs to be atomic
+	defer lock.Unlock()
 
-	//TODO : ensure atomicity if concurrent access possible
+	//TODO : ensure atomicity if concurrent access possible ✅
+
 	transactionDate := tx.Created
 	accountTxs := accountTransactions[pub]
 
@@ -709,7 +728,10 @@ func insertTransactionSorted(pub string, tx *Transaction) {
 		return
 	}
 
-	// find insertion index
+	// find insertion index - finds the first index
+	// where accountTxs[i].Created <= transactionDate
+	// i.e. the first transaction that is older
+	//  than or equal to tx
 	i := 0
 	for i < len(accountTxs) && accountTxs[i].Created.After(transactionDate) {
 		i++
