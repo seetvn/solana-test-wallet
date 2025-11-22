@@ -13,19 +13,26 @@ import (
 	"time"
 
 	"github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/programs/system"
 	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gagliardetto/solana-go/rpc/ws"
 
+	confirm "github.com/gagliardetto/solana-go/rpc/sendAndConfirmTransaction"
 	"github.com/gin-gonic/gin"
 	"github.com/mr-tron/base58"
 )
 
 var client = rpc.New(rpc.DevNet_RPC)
+var transactions []*Transaction
+var accountTransactions = make(map[string][]*Transaction)
 
 func main() {
 	r := gin.Default()
 	r.POST("/init", handleInit)                  //implemented
 	r.POST("/exchange_rate", handleExchangeRate) //	implemented
 	r.POST("/balance", handleBalance)            // implemented
+	r.POST("/send", handleSend)                  // implemented
+	r.POST("/transactions", handleTransactions)  // implemented
 	r.Run()
 }
 
@@ -41,18 +48,21 @@ func createWallet() (*solana.PrivateKey, solana.PublicKey) {
 }
 
 func handleInit(c *gin.Context) {
+
+	// 1 - create new wallet
 	priv, pub := createWallet()
 	resp := InitResponse{
 		PublicKey:  pub.String(),
 		PrivateKey: priv.String(),
 	}
+	// 2 - return response
 	c.JSON(http.StatusOK, resp)
 }
 
 func handleExchangeRate(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
-
+	// 1 - get exchange rate
 	rate, err := getExchangeRate(ctx)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -62,7 +72,7 @@ func handleExchangeRate(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, ExchangeRateResponse{Error: "failed to fetch price"})
 		return
 	}
-
+	// 2 - return response
 	c.JSON(http.StatusOK, ExchangeRateResponse{SolEur: rate})
 }
 
@@ -121,7 +131,7 @@ func getExchangeRate(ctx context.Context) (float64, error) {
 
 func getBalance(ctx context.Context, publicKey string) (uint64, error) {
 
-	// not a network call, just key parsing
+	// not a network call just key parsing
 	pub, err := solana.PublicKeyFromBase58(publicKey)
 	if err != nil {
 		return 0, fmt.Errorf("invalid public key: %w", err)
@@ -152,6 +162,7 @@ func handleBalance(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 
+	// 1 - get balance in lamports
 	balance, err := getBalance(ctx, req.PublicKey)
 	if err != nil {
 		log.Println("GetBalance error:", err)
@@ -166,14 +177,17 @@ func handleBalance(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to get balance"})
 		return
 	}
-	// get exchange rate for conversion
+	// 2 - get exchange rate for conversion
 	rate, err := getExchangeRate(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusBadGateway, ErrorResponse{Error: "failed to get exchange rate for lamports to EUR conversion"})
 		return
 	}
+
+	// 3 - convert lamports to EUR string
 	eurBalance := lamportsToEUR(int64(balance), rate)
 
+	// 4 - return response
 	resp := BalanceResponse{
 		Balance: eurBalance,
 	}
@@ -225,4 +239,444 @@ func lamportsToEUR(lamports int64, rate float64) string {
 	sol := float64(lamports) / 1e9
 	eur := sol * rate
 	return "EUR " + strconv.FormatFloat(eur, 'f', 2, 64)
+}
+
+func handleSend(c *gin.Context) {
+
+	// send SOL from one account to another
+
+	var req SendRequest
+
+	// bind JSON request body
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "invalid request"})
+		return
+	}
+
+	// ---- 0. Load sender private key ----
+	privKey, err := loadPrivateKey(req.PrivateKey)
+
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "invalid private key"})
+		return
+	}
+	log.Println("Using sender:", privKey.PublicKey().String())
+
+	// ---- 1. Load recipient public key ----
+	receiverPub, err := solana.PublicKeyFromBase58(req.To)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "invalid recipient public key"})
+		return
+	}
+
+	// ---- 2. Convert EUR to SOL ----
+	rate, err := getExchangeRate(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "failed to convert: could not get exchange rate"})
+		return
+	}
+	log.Println(" Before sending : Exchange rate for EUR to SOL:", rate)
+
+	convertedSols, err := eurToSol(req.Amount, rate) //changes EUR string to lamports
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "failed to convert"})
+		return
+	}
+
+	// ============================
+	// 3. BUILD TRANSACTION
+	// ============================
+
+	// 3.1 - get latest blockhash (Solana refuses old blockhashes)
+	ctx := c.Request.Context()
+	bh, err := client.GetLatestBlockhash(ctx, rpc.CommitmentProcessed)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to get blockhash"})
+		return
+	}
+
+	// 3.2 - create transfer in'struct'ion
+	// hahah get it? cos structs??
+	// please laugh
+	transferTx, err := solana.NewTransaction(
+		[]solana.Instruction{
+			system.NewTransferInstruction(
+				convertedSols,       // lamports (1 SOL = 1,000,000,000 lamports)
+				privKey.PublicKey(), // sender
+				receiverPub,         // receiver
+			).Build(),
+		},
+		bh.Value.Blockhash,
+		solana.TransactionPayer(privKey.PublicKey()),
+	)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to create transaction"})
+		return
+	}
+	log.Println("Transaction built")
+
+	// ============================
+	// 4. SIGN TRANSACTION
+	// ============================
+
+	_, err = transferTx.Sign(func(pub solana.PublicKey) *solana.PrivateKey {
+		// match signer to required accounts
+		if pub.Equals(privKey.PublicKey()) {
+			return &privKey
+		}
+		return nil
+	})
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to sign transaction"})
+		return
+	}
+	log.Println("Transaction signed")
+
+	// ============================
+	// 5. SEND + CONFIRM ONCHAIN
+	// ============================
+
+	// TODO: persistent websocket connection instead of creating new one each request
+	// ============================
+	// 5. SEND + CONFIRM ONCHAIN
+	// ============================
+
+	// 5.1 - connect to websocket
+	wsCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+
+	wsClient, err := ws.Connect(wsCtx, rpc.DevNet_WS)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to connect websocket"})
+		return
+	}
+	defer wsClient.Close()
+
+	// 5.2 - send with options
+	opts := rpc.TransactionOpts{
+		SkipPreflight:       true,                    // Skip simulation
+		PreflightCommitment: rpc.CommitmentProcessed, // Use latest state for preflight (even though we skip it)
+	}
+
+	timeout := 30 * time.Second
+
+	sig, err := confirm.SendAndConfirmTransactionWithOpts(
+		ctx,
+		client,
+		wsClient,
+		transferTx,
+		opts,
+		&timeout,
+	)
+
+	if err != nil {
+		log.Println("SendAndConfirmTransaction error:", err)
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "transaction failed"})
+		return
+	}
+
+	log.Println("Transaction confirmed with signature:", sig.String())
+	// save transaction to in-memory list - "cache"
+	transactions = append(transactions, &Transaction{
+		Created:      time.Now(),
+		Amount:       strconv.FormatUint(convertedSols, 10),
+		Counterparty: receiverPub.String(),
+		Signature:    sig.String(),
+	})
+
+	// save sender-specific transactions
+	insertTransactionSorted(privKey.PublicKey().String(), &Transaction{
+		Created:      time.Now(),
+		Amount:       strconv.FormatUint(convertedSols, 10), //ngeated
+		Counterparty: receiverPub.String(),
+		Signature:    sig.String(),
+	})
+	// save receiver-specific transactions
+	insertTransactionSorted(receiverPub.String(), &Transaction{
+		Created:      time.Now(),
+		Amount:       strconv.FormatUint(convertedSols, 10),
+		Counterparty: privKey.PublicKey().String(),
+		Signature:    sig.String(),
+	})
+
+	// ============================
+	// 6. RETURN SUCCESS RESPONSE
+	// ============================
+
+	var resp SendResponse
+	resp.Signature = sig.String()
+	c.JSON(http.StatusOK, resp)
+}
+
+func handleTransactions(c *gin.Context) {
+
+	// list all transactions for a given account
+
+	// json binding
+	var req TransactionsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "invalid request"})
+		return
+	}
+
+	reqPublicKey := req.PublicKey
+	// log.Println(reqPublicKey)
+
+	//  1  - check for cahched transactions first
+	transactionsForAccount, exists := accountTransactions[reqPublicKey]
+	var allSignatures []*rpc.TransactionSignature
+	var err error
+
+	// 1.1 - not exists in cache, fetch from network
+	if !exists {
+		log.Println(" 😱😱 No cached signatures, fetching all signatures from network 😱😱")
+		// fetch all signatures for the account
+		allSignatures, err = fetchSignatures(c.Request.Context(), solana.MustPublicKeyFromBase58(reqPublicKey))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch all signatures from network"})
+			return
+		}
+		// 1.1 - exists in cache, fetch only missing signatures
+	} else {
+		log.Println(" 🖋️🖋️ Using cached signatures : will only fetching mising ones 🖋️🖋️ ")
+		// get timestamp of most recent cached transaction
+		// guarantee there is at least one transaction
+		mostRecent := transactionsForAccount[0].Signature
+		sig, err := solana.SignatureFromBase58(mostRecent)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: " failed fetching transaction : failed to parse cached signature"})
+			return
+		}
+		// fetch all signatures before that signature sincesce latest ones are in cache
+		allSignatures, err = fetchSignaturesBefore(c.Request.Context(), solana.MustPublicKeyFromBase58(reqPublicKey), sig)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch signatures from network"})
+			return
+		}
+	}
+
+	// 2 - fetch transaction details for each signature
+	log.Println(" 🤓 🤓 Fetching transaction details for", len(allSignatures), "signatures 🤓 🤓 ")
+	fetchedTransactions, err := fetchTransactionDetails(c.Request.Context(), solana.MustPublicKeyFromBase58(reqPublicKey), allSignatures)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch transaction details from network"})
+		return
+	}
+
+	// 3 - merge fetched transactions into cache
+	if !exists {
+		accountTransactions[reqPublicKey] = fetchedTransactions
+	} else {
+		// append new transactions to existing cache
+		// they are already sorted since signatures were fetched in chronological order i.e. newest first
+		accountTransactions[reqPublicKey] = append(accountTransactions[reqPublicKey], transactionsForAccount...)
+	}
+	log.Println(" ✅ ✅ Cached transactions for account", reqPublicKey, ": now has", len(accountTransactions[reqPublicKey]), "transactions ✅ ✅ ")
+	// 4 - return all transactions
+	c.JSON(http.StatusOK, TransactionsResponse{Transactions: fetchedTransactions})
+}
+
+func fetchSignatures(ctx context.Context, pub solana.PublicKey) ([]*rpc.TransactionSignature, error) {
+
+	// fetch all signatures for the given public key, paging as needed
+
+	var all []*rpc.TransactionSignature
+	var before *solana.Signature
+
+	limit := 1000
+
+	for {
+		opts := &rpc.GetSignaturesForAddressOpts{
+			Limit:      &limit,
+			Commitment: rpc.CommitmentConfirmed,
+		}
+
+		if before != nil {
+			opts.Before = *before
+		}
+
+		list, err := client.GetSignaturesForAddressWithOpts(ctx, pub, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(list) == 0 {
+			break
+		}
+
+		all = append(all, list...)
+
+		last := list[len(list)-1].Signature
+		before = &last
+
+		// No more pages
+		if len(list) < limit {
+			break
+		}
+	}
+
+	return all, nil
+}
+
+func fetchSignaturesBefore(ctx context.Context, pub solana.PublicKey, beforeSig solana.Signature) ([]*rpc.TransactionSignature, error) {
+
+	// fetch all signatures for the given public key before the given signature, paging as needed
+
+	var result []*rpc.TransactionSignature
+	// Start from the given signature
+	var before *solana.Signature = &beforeSig
+	limit := 1000
+
+	for {
+		opts := &rpc.GetSignaturesForAddressOpts{
+			Limit:      &limit,
+			Before:     *before,
+			Commitment: rpc.CommitmentConfirmed,
+		}
+
+		sigs, err := client.GetSignaturesForAddressWithOpts(ctx, pub, opts)
+		if err != nil {
+			return nil, err
+		}
+		if len(sigs) == 0 {
+			break
+		}
+
+		// Add all signatures from this batch
+		result = append(result, sigs...)
+
+		// Stop paging if fewer than limit returned (reached the end)
+		if len(sigs) < limit {
+			break
+		}
+
+		// Prepare next page
+		last := sigs[len(sigs)-1].Signature
+		before = &last
+	}
+
+	return result, nil
+}
+
+func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*rpc.TransactionSignature) ([]*Transaction, error) {
+
+	// fetch transaction details for each signature
+
+	results := make([]*Transaction, 0, len(sigs))
+
+	for _, s := range sigs {
+
+		tx, err := client.GetTransaction(ctx, s.Signature, &rpc.GetTransactionOpts{Commitment: rpc.CommitmentConfirmed})
+		if err != nil {
+			// common: some old transactions may not be retrievable anymore - gpt-5
+			continue
+		}
+
+		// convert to Transaction
+		parsed, err := convertToLocalModel(pub, s, tx)
+		if err != nil {
+			continue
+		}
+
+		results = append(results, parsed)
+	}
+
+	return results, nil
+}
+
+func convertToLocalModel(pub solana.PublicKey, sig *rpc.TransactionSignature, tx *rpc.GetTransactionResult) (*Transaction, error) {
+
+	// Basic sanity check
+	if tx == nil || tx.Meta == nil {
+		return nil, fmt.Errorf("missing transaction meta")
+	}
+
+	// Decode the actual solana.Transaction from the envelope
+	rawTx, err := tx.Transaction.GetTransaction()
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode transaction: %w", err)
+	}
+
+	pre := tx.Meta.PreBalances
+	post := tx.Meta.PostBalances
+
+	if len(pre) != len(post) || len(pre) != len(rawTx.Message.AccountKeys) {
+		return nil, fmt.Errorf("mismatched lengths in balances/account keys")
+	}
+
+	var amount int64
+	var counterparty string
+
+	// Find our account index and compute balance delta
+	for i := range pre {
+		if pre[i] == post[i] {
+			continue
+		}
+
+		accKey := rawTx.Message.AccountKeys[i]
+
+		// If this is the pubkey, record the signed change
+		if accKey.Equals(pub) {
+			diff := int64(post[i]) - int64(pre[i]) // + = received, - = sent
+			amount = diff
+		} else {
+			// Likely counterparty (for a simple SOL transfer)
+			// You may want extra checks to skip program/system accounts - GPT-5
+			if counterparty == "" {
+				counterparty = accKey.String()
+			}
+		}
+	}
+
+	// Derive timestamp: prefer tx.BlockTime, then sig.BlockTime, fallback to now.
+	var created time.Time
+	switch {
+	case tx.BlockTime != nil:
+		created = time.Unix(int64(*tx.BlockTime), 0).UTC()
+	case sig.BlockTime != nil:
+		created = time.Unix(int64(*sig.BlockTime), 0).UTC()
+	default:
+		created = time.Now().UTC()
+	}
+	currentRate, err := getExchangeRate(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("failed to get current exchange rate: %w", err)
+	}
+
+	return &Transaction{
+		Created: created,
+		// convert lamports back to EUR string
+		Amount:       lamportsToEUR(amount, currentRate),
+		Counterparty: counterparty,
+		Signature:    sig.Signature.String(),
+	}, nil
+}
+func insertTransactionSorted(pub string, tx *Transaction) {
+
+	// insert transaction into account, placing it in correct chronological order (newest first)
+
+	log.Println(" 📑📑Inserting transaction for account", pub, " 📑 📑")
+
+	//TODO : ensure atomicity if concurrent access possible
+	transactionDate := tx.Created
+	accountTxs := accountTransactions[pub]
+
+	if len(accountTxs) == 0 {
+		accountTransactions[pub] = []*Transaction{tx}
+		return
+	}
+
+	// find insertion index
+	i := 0
+	for i < len(accountTxs) && accountTxs[i].Created.After(transactionDate) {
+		i++
+	}
+
+	accountTransactions[pub] = append(accountTxs, nil)
+	copy(accountTransactions[pub][i+1:], accountTransactions[pub][i:])
+
+	// insert at index i
+	accountTransactions[pub][i] = tx
+
 }
