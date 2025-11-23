@@ -167,7 +167,7 @@ func getBalance(ctx context.Context, publicKey string) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid public key: %w", err)
 	}
-	//TODO: add semaphore to limit concurrent requests
+	//TODO: add rate-limiter to limit concurrent requests
 	out, err := client.GetBalance(
 		ctx,
 		pub,
@@ -302,6 +302,11 @@ func handleSend(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "invalid recipient public key"})
 		return
 	}
+	// ---- 1.5 - prevent self-transfer ----
+	if receiverPub.Equals(privKey.PublicKey()) {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "sender and recipient cannot be the same"})
+		return
+	}
 
 	// ---- 2. Convert EUR to SOL ----
 	// -- critical region : acquire read lock to get exchange rate --
@@ -426,7 +431,7 @@ func handleSend(c *gin.Context) {
 	// save sender-specific transactions
 	insertTransactionSorted(privKey.PublicKey().String(), &Transaction{
 		Created:      time.Now(),
-		Amount:       strconv.FormatUint(convertedSols, 10), //ngeated
+		Amount:       strconv.FormatInt(int64(convertedSols)*(-1), 10), //ngeated
 		Counterparty: receiverPub.String(),
 		Signature:    sig.String(),
 	})
@@ -478,10 +483,10 @@ func handleTransactions(c *gin.Context) {
 		// 1.1 - exists in cache, fetch only missing signatures
 	} else {
 		log.Println(" 🖋️🖋️ Using cached signatures : will only fetching mising ones 🖋️🖋️ ")
-		// get timestamp of most recent cached transaction
+		// get timestamp of latest cached transaction
 		// guarantee there is at least one transaction
-		mostRecent := transactionsForAccount[0].Signature
-		sig, err := solana.SignatureFromBase58(mostRecent)
+		latestFromCache := transactionsForAccount[len(transactionsForAccount)-1].Signature
+		sig, err := solana.SignatureFromBase58(latestFromCache)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: " failed fetching transaction : failed to parse cached signature"})
 			return
@@ -496,7 +501,22 @@ func handleTransactions(c *gin.Context) {
 
 	// 2 - fetch transaction details for each signature
 	log.Println(" 🤓 🤓 Fetching transaction details for", len(allSignatures), "signatures 🤓 🤓 ")
+	// no new signatures -> so just return cached transactions
+	if len(allSignatures) == 0 {
+		latestTransaction := transactionsForAccount[0]
+		exchangeRateMutex.RLock()
+		if v, err := strconv.ParseInt(latestTransaction.Amount, 10, 64); err == nil {
+			latestTransaction.Amount = lamportsToEUR(v, exchangeRateCache)
+		}
+		exchangeRateMutex.RUnlock()
+		//
+		transactionsForAccount[0] = latestTransaction
+
+		c.JSON(http.StatusOK, TransactionsResponse{Transactions: transactionsForAccount})
+		return
+	}
 	fetchedTransactions, err := fetchTransactionDetails(c.Request.Context(), solana.MustPublicKeyFromBase58(reqPublicKey), allSignatures)
+	log.Println(" 🤓 🤓 Fetched", len(fetchedTransactions), "transactions 🤓 🤓 ")
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch transaction details from network"})
 		return
@@ -516,9 +536,10 @@ func handleTransactions(c *gin.Context) {
 			accountTransactions[reqPublicKey] = append(accountTransactions[reqPublicKey], transactionsForAccount...)
 		}
 	}
+	//TODO: when there is a mismatch between signatures and transactions fetched -> caching becomes inconsistent
 	log.Println(" ✅ ✅ Cached transactions for account", reqPublicKey, ": now has", len(accountTransactions[reqPublicKey]), "transactions ✅ ✅ ")
 	// 4 - return all transactions
-	c.JSON(http.StatusOK, TransactionsResponse{Transactions: fetchedTransactions})
+	c.JSON(http.StatusOK, TransactionsResponse{Transactions: accountTransactions[reqPublicKey]})
 }
 
 func fetchSignatures(ctx context.Context, pub solana.PublicKey) ([]*rpc.TransactionSignature, error) {
@@ -567,6 +588,8 @@ func fetchSignaturesBefore(ctx context.Context, pub solana.PublicKey, beforeSig 
 
 	// fetch all signatures for the given public key before the given signature, paging as needed
 
+	log.Println("Fetching signatures before", beforeSig.String())
+
 	var result []*rpc.TransactionSignature
 	// Start from the given signature
 	var before *solana.Signature = &beforeSig
@@ -605,28 +628,66 @@ func fetchSignaturesBefore(ctx context.Context, pub solana.PublicKey, beforeSig 
 
 func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*rpc.TransactionSignature) ([]*Transaction, error) {
 
-	// fetch transaction details for each signature
+	// fetch transaction details for each signature concurrently
 
-	results := make([]*Transaction, 0, len(sigs))
+	// Pre-allocate result slice to preserve order
+	results := make([]*Transaction, len(sigs))
+	// local mutex to protect writes to results slice
+	var mu sync.Mutex
 
-	for _, s := range sigs {
+	// Semaphore to control concurrency (max 10 goroutines at once)
+	const maxConcurrent = 10 // incrase if needed.
+	sem := make(chan struct{}, maxConcurrent)
 
-		tx, err := client.GetTransaction(ctx, s.Signature, &rpc.GetTransactionOpts{Commitment: rpc.CommitmentConfirmed})
-		if err != nil {
-			// common: some old transactions may not be retrievable anymore - gpt-5
-			continue
-		}
+	// WaitGroup to wait for all goroutines to complete
+	var wg sync.WaitGroup
 
-		// convert to Transaction
-		parsed, err := convertToLocalModel(pub, s, tx)
-		if err != nil {
-			continue
-		}
+	// Loop through all signatures with index
+	for i, s := range sigs {
+		wg.Add(1)         // Increment counter for this goroutine
+		sem <- struct{}{} // Acquire semaphore slot (blocks if 10 are running)
 
-		results = append(results, parsed)
+		// Launch goroutine for this signature
+		go func(idx int, sig *rpc.TransactionSignature) {
+			defer wg.Done()          // Decrement counter when done
+			defer func() { <-sem }() // Release semaphore slot
+
+			// Fetch transaction
+			tx, err := client.GetTransaction(ctx, sig.Signature, &rpc.GetTransactionOpts{
+				Commitment: rpc.CommitmentConfirmed,
+			})
+			if err != nil {
+				// Skip if transaction not retrievable (leave nil)
+				return
+			}
+
+			// Convert to local model
+			parsed, err := convertToLocalModel(pub, sig, tx)
+			if err != nil {
+				return
+			}
+
+			// Store at original index to preserve order (protected by mutex)
+			mu.Lock()
+			results[idx] = parsed
+			mu.Unlock()
+		}(i, s) // Pass index and signature to goroutine
 	}
 
-	return results, nil
+	// Wait for all goroutines to finish
+	wg.Wait()
+
+	// Filter out nils (failed fetches) while preserving order - CLAUDE
+	filtered := make([]*Transaction, 0, len(results))
+	for _, r := range results {
+		if r != nil {
+			filtered = append(filtered, r)
+		} else {
+			log.Println(" Skipped a transaction due to fetch/parse error ", r)
+		}
+	}
+
+	return filtered, nil
 }
 
 func convertToLocalModel(pub solana.PublicKey, sig *rpc.TransactionSignature, tx *rpc.GetTransactionResult) (*Transaction, error) {
