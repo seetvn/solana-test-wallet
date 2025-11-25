@@ -24,13 +24,15 @@ import (
 )
 
 var client = rpc.New(rpc.DevNet_RPC)
-var transactions []*Transaction
-var accountTransactions = make(map[string][]*Transaction)
+
 var exchangeRateCache float64
 
 // concurrency primitives
 var exchangeRateMutex = &sync.RWMutex{}
-var accountLocks sync.Map // map[string]*sync.Mutex
+
+var accountLocks sync.Map            // map[string]*sync.Mutex to lock per account for transaction caching
+var accountTransactionLocks sync.Map // map[string]*sync.Mutex to lock per account for actual transaction sending
+var accountTransactions sync.Map     // Changed from: map[string][]*Transaction
 
 func main() {
 
@@ -302,11 +304,6 @@ func handleSend(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "invalid recipient public key"})
 		return
 	}
-	// ---- 1.5 - prevent self-transfer ----
-	if receiverPub.Equals(privKey.PublicKey()) {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "sender and recipient cannot be the same"})
-		return
-	}
 
 	// ---- 2. Convert EUR to SOL ----
 	// -- critical region : acquire read lock to get exchange rate --
@@ -326,13 +323,38 @@ func handleSend(c *gin.Context) {
 		return
 	}
 
+	ctx := c.Request.Context()
+	// ---- 2.5 Check sender balance ----
+
+	senderBalance, err := getBalance(ctx, privKey.PublicKey().String())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to check sender balance"})
+		return
+	}
+
+	if senderBalance < convertedSols {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "insufficient funds"})
+		return
+	}
+
 	// ============================
 	// 3. BUILD TRANSACTION
 	// ============================
 
 	// 3.1 - get latest blockhash (Solana refuses old blockhashes)
-	ctx := c.Request.Context()
-	bh, err := client.GetLatestBlockhash(ctx, rpc.CommitmentProcessed)
+
+	// -- critical region : acquire transaction lock for this sender --
+	// to ensure that only one transaction per sender is built/sent at a time
+	// and not spam the network with multiple requests
+	txSolanaLock := getTransactionLockForPub(privKey.PublicKey().String())
+	txSolanaLock.Lock()
+	defer txSolanaLock.Unlock()
+
+	// Create independent context for Solana operations that won't be cancelled by HTTP
+	solanaCTX, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	bh, err := client.GetLatestBlockhash(solanaCTX, rpc.CommitmentProcessed)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to get blockhash"})
 		return
@@ -386,10 +408,7 @@ func handleSend(c *gin.Context) {
 	// ============================
 
 	// 5.1 - connect to websocket
-	wsCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-
-	wsClient, err := ws.Connect(wsCtx, rpc.DevNet_WS)
+	wsClient, err := ws.Connect(solanaCTX, rpc.DevNet_WS)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to connect websocket"})
 		return
@@ -405,7 +424,7 @@ func handleSend(c *gin.Context) {
 	timeout := 30 * time.Second
 
 	sig, err := confirm.SendAndConfirmTransactionWithOpts(
-		ctx,
+		solanaCTX,
 		client,
 		wsClient,
 		transferTx,
@@ -421,17 +440,17 @@ func handleSend(c *gin.Context) {
 
 	log.Println("Transaction confirmed with signature:", sig.String())
 	// save transaction to in-memory list - "cache"
-	transactions = append(transactions, &Transaction{
-		Created:      time.Now(),
-		Amount:       strconv.FormatUint(convertedSols, 10),
-		Counterparty: receiverPub.String(),
-		Signature:    sig.String(),
-	})
+	// transactions = append(transactions, &Transaction{
+	// 	Created:      time.Now(),
+	// 	Amount:       strconv.FormatUint(convertedSols, 10),
+	// 	Counterparty: receiverPub.String(),
+	// 	Signature:    sig.String(),
+	// })
 
 	// save sender-specific transactions
 	insertTransactionSorted(privKey.PublicKey().String(), &Transaction{
 		Created:      time.Now(),
-		Amount:       strconv.FormatInt(int64(convertedSols)*(-1), 10), //ngeated
+		Amount:       strconv.FormatUint(convertedSols, 10), //ngeated
 		Counterparty: receiverPub.String(),
 		Signature:    sig.String(),
 	})
@@ -467,7 +486,9 @@ func handleTransactions(c *gin.Context) {
 	// log.Println(reqPublicKey)
 
 	//  1  - check for cahched transactions first
-	transactionsForAccount, exists := accountTransactions[reqPublicKey]
+	trans, exists := accountTransactions.Load(reqPublicKey)
+
+	transactionsForAccount, _ := trans.([]*Transaction)
 	var allSignatures []*rpc.TransactionSignature
 	var err error
 
@@ -483,10 +504,10 @@ func handleTransactions(c *gin.Context) {
 		// 1.1 - exists in cache, fetch only missing signatures
 	} else {
 		log.Println(" 🖋️🖋️ Using cached signatures : will only fetching mising ones 🖋️🖋️ ")
-		// get timestamp of latest cached transaction
+		// get timestamp of most recent cached transaction
 		// guarantee there is at least one transaction
-		latestFromCache := transactionsForAccount[len(transactionsForAccount)-1].Signature
-		sig, err := solana.SignatureFromBase58(latestFromCache)
+		mostRecent := transactionsForAccount[0].Signature
+		sig, err := solana.SignatureFromBase58(mostRecent)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: " failed fetching transaction : failed to parse cached signature"})
 			return
@@ -515,6 +536,9 @@ func handleTransactions(c *gin.Context) {
 		c.JSON(http.StatusOK, TransactionsResponse{Transactions: transactionsForAccount})
 		return
 	}
+	// NOTE : if there is an error in fetching transactions, the cahce gets updated wrong
+	// from that point onwards cache updates are wrong
+	// quick fix : restart server and running endpint works
 	fetchedTransactions, err := fetchTransactionDetails(c.Request.Context(), solana.MustPublicKeyFromBase58(reqPublicKey), allSignatures)
 	log.Println(" 🤓 🤓 Fetched", len(fetchedTransactions), "transactions 🤓 🤓 ")
 	if err != nil {
@@ -528,18 +552,27 @@ func handleTransactions(c *gin.Context) {
 		lock := getLockForPub(reqPublicKey)
 		lock.Lock()
 		defer lock.Unlock() // defer here because operation scope is larger
+
 		if !exists {
-			accountTransactions[reqPublicKey] = fetchedTransactions
+			accountTransactions.Store(reqPublicKey, fetchedTransactions)
 		} else {
+			// Type assert to get the slice
+			existingTxs := trans.([]*Transaction)
+
 			// append new transactions to existing cache
 			// they are already sorted since signatures were fetched in chronological order i.e. newest first
-			accountTransactions[reqPublicKey] = append(accountTransactions[reqPublicKey], transactionsForAccount...)
+			updatedTxs := append(existingTxs, fetchedTransactions...)
+			accountTransactions.Store(reqPublicKey, updatedTxs)
 		}
 	}
 	//TODO: when there is a mismatch between signatures and transactions fetched -> caching becomes inconsistent
-	log.Println(" ✅ ✅ Cached transactions for account", reqPublicKey, ": now has", len(accountTransactions[reqPublicKey]), "transactions ✅ ✅ ")
+	// Load the transactions from sync.Map
+	value, _ := accountTransactions.Load(reqPublicKey)
+	txs := value.([]*Transaction)
+
+	log.Println(" ✅ ✅ Cached transactions for account", reqPublicKey, ": now has", len(txs), "transactions ✅ ✅ ")
 	// 4 - return all transactions
-	c.JSON(http.StatusOK, TransactionsResponse{Transactions: accountTransactions[reqPublicKey]})
+	c.JSON(http.StatusOK, TransactionsResponse{Transactions: txs})
 }
 
 func fetchSignatures(ctx context.Context, pub solana.PublicKey) ([]*rpc.TransactionSignature, error) {
@@ -588,8 +621,6 @@ func fetchSignaturesBefore(ctx context.Context, pub solana.PublicKey, beforeSig 
 
 	// fetch all signatures for the given public key before the given signature, paging as needed
 
-	log.Println("Fetching signatures before", beforeSig.String())
-
 	var result []*rpc.TransactionSignature
 	// Start from the given signature
 	var before *solana.Signature = &beforeSig
@@ -633,7 +664,11 @@ func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*
 	// Pre-allocate result slice to preserve order
 	results := make([]*Transaction, len(sigs))
 	// local mutex to protect writes to results slice
-	var mu sync.Mutex
+	// var mu sync.Mutex
+
+	// TODO: use different RPC endpoint for history fetching - this one fails after some requests
+	// TODO: add retry logic for rate-limit errors
+	historyClient := rpc.New("https://solana-devnet.g.alchemy.com/v2/demo")
 
 	// Semaphore to control concurrency (max 10 goroutines at once)
 	const maxConcurrent = 10 // incrase if needed.
@@ -653,24 +688,26 @@ func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*
 			defer func() { <-sem }() // Release semaphore slot
 
 			// Fetch transaction
-			tx, err := client.GetTransaction(ctx, sig.Signature, &rpc.GetTransactionOpts{
+			tx, err := historyClient.GetTransaction(ctx, sig.Signature, &rpc.GetTransactionOpts{
 				Commitment: rpc.CommitmentConfirmed,
 			})
 			if err != nil {
 				// Skip if transaction not retrievable (leave nil)
+				fmt.Println(" Skipping transaction fetch error for sig ", sig.Signature.String(), ": ", err)
 				return
 			}
 
 			// Convert to local model
 			parsed, err := convertToLocalModel(pub, sig, tx)
 			if err != nil {
+				fmt.Println(" Skipping transaction parse error for sig ", sig.Signature.String(), ": ", err)
 				return
 			}
 
 			// Store at original index to preserve order (protected by mutex)
-			mu.Lock()
+			// mu.Lock() - not needed since each goroutine writes to unique index
 			results[idx] = parsed
-			mu.Unlock()
+			// mu.Unlock()
 		}(i, s) // Pass index and signature to goroutine
 	}
 
@@ -768,40 +805,47 @@ func getLockForPub(pub string) *sync.Mutex {
 	return lockIface.(*sync.Mutex)
 }
 
-func insertTransactionSorted(pub string, tx *Transaction) {
+func getTransactionLockForPub(pub string) *sync.Mutex {
+	lockIface, _ := accountTransactionLocks.LoadOrStore(pub, &sync.Mutex{})
+	return lockIface.(*sync.Mutex)
+}
 
+func insertTransactionSorted(pub string, tx *Transaction) {
 	// insert transaction into account, placing it in correct chronological order (newest first)
 
 	log.Println(" 📑📑Inserting transaction for account", pub, " 📑 📑")
-	lock := getLockForPub(pub)
+
 	// acquire lock for this account to update its transactions
+	lock := getLockForPub(pub)
 	lock.Lock()
 	// defer here because operation scope is larger : whole code block needs to be atomic
 	defer lock.Unlock()
 
-	//TODO : ensure atomicity if concurrent access possible ✅
-
-	transactionDate := tx.Created
-	accountTxs := accountTransactions[pub]
+	// Load current transactions for this account from sync.Map
+	value, _ := accountTransactions.LoadOrStore(pub, []*Transaction{})
+	accountTxs := value.([]*Transaction)
 
 	if len(accountTxs) == 0 {
-		accountTransactions[pub] = []*Transaction{tx}
+		accountTransactions.Store(pub, []*Transaction{tx})
 		return
 	}
 
 	// find insertion index - finds the first index
-	// where accountTxs[i].Created <= transactionDate
+	// where accountTxs[i].Created <= tx.Created
 	// i.e. the first transaction that is older
-	//  than or equal to tx
+	// than or equal to tx
 	i := 0
-	for i < len(accountTxs) && accountTxs[i].Created.After(transactionDate) {
+	for i < len(accountTxs) && accountTxs[i].Created.After(tx.Created) {
 		i++
 	}
 
-	accountTransactions[pub] = append(accountTxs, nil)
-	copy(accountTransactions[pub][i+1:], accountTransactions[pub][i:])
+	// Create new slice with room for one more transaction
+	newTxs := append(accountTxs, nil)
+	// Shift elements from original slice to make space at index i
+	copy(newTxs[i+1:], accountTxs[i:])
+	// Insert new transaction at index i
+	newTxs[i] = tx
 
-	// insert at index i
-	accountTransactions[pub][i] = tx
-
+	// Store the updated slice back to sync.Map
+	accountTransactions.Store(pub, newTxs)
 }
