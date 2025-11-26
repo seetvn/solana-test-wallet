@@ -56,7 +56,7 @@ func main() {
 	r.POST("/balance", handleBalance)
 	r.POST("/send", handleSend)
 	r.POST("/transactions", handleTransactions)
-	r.Run()
+	r.Run(":8888")
 }
 
 func createWallet() (*solana.PrivateKey, solana.PublicKey) {
