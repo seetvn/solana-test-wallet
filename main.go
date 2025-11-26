@@ -327,10 +327,12 @@ func handleSend(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	// Create independent context for Solana operations that won't be cancelled by HTTP
+	solanaCTX, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	// ---- 2.5 Check sender balance ----
 
-	senderBalance, err := getBalance(ctx, privKey.PublicKey().String())
+	senderBalance, err := getBalance(solanaCTX, privKey.PublicKey().String())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to check sender balance"})
 		return
@@ -353,10 +355,6 @@ func handleSend(c *gin.Context) {
 	txSolanaLock := getTransactionLockForPub(privKey.PublicKey().String())
 	txSolanaLock.Lock()
 	defer txSolanaLock.Unlock()
-
-	// Create independent context for Solana operations that won't be cancelled by HTTP
-	solanaCTX, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
 
 	bh, err := client.GetLatestBlockhash(solanaCTX, rpc.CommitmentConfirmed)
 	if err != nil {
