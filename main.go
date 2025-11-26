@@ -454,7 +454,7 @@ func handleSend(c *gin.Context) {
 	// save sender-specific transactions
 	insertTransactionSorted(privKey.PublicKey().String(), &Transaction{
 		Created:      time.Now(),
-		Amount:       strconv.FormatUint(convertedSols, 10), //ngeated
+		Amount:       strconv.FormatInt(-int64(convertedSols), 10), //ngeated
 		Counterparty: receiverPub.String(),
 		Signature:    sig.String(),
 	})
@@ -510,9 +510,9 @@ func handleTransactions(c *gin.Context) {
 
 		log.Println(" 🖋️🖋️ Using cached signatures : will only fetching mising ones 🖋️🖋️ ")
 
-		// get timestamp of most recent cached transaction
+		// get timestamp of  earliest cached transaction
 		// guaranteed there is at least one transaction
-		mostRecent := transactionsForAccount[0].Signature
+		mostRecent := transactionsForAccount[len(transactionsForAccount)-1].Signature
 		sig, err := solana.SignatureFromBase58(mostRecent)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: " failed fetching transaction : failed to parse cached signature"})
@@ -535,6 +535,7 @@ func handleTransactions(c *gin.Context) {
 		latestTransaction := transactionsForAccount[0]
 		exchangeRateMutex.RLock()
 
+		// convert latest transaction amount to EUR
 		if v, err := strconv.ParseInt(latestTransaction.Amount, 10, 64); err == nil {
 			latestTransaction.Amount = lamportsToEUR(v, exchangeRateCache)
 		}
@@ -568,6 +569,18 @@ func handleTransactions(c *gin.Context) {
 			accountTransactions.Store(reqPublicKey, fetchedTransactions)
 		} else {
 			existingTxs := trans.([]*Transaction)
+			//  - - - critical region : convert cached lamport amounts to EUR - - -
+			exchangeRateMutex.RLock()
+			rate := exchangeRateCache
+			exchangeRateMutex.RUnlock()
+			// - - end of critical region --
+
+			// convert existing cached amounts to EUR strings
+			for i, t := range existingTxs {
+				if v, err := strconv.ParseInt(t.Amount, 10, 64); err == nil {
+					existingTxs[i].Amount = lamportsToEUR(v, rate)
+				}
+			}
 
 			// append new transactions to existing cache
 			// already sorted since signatures were fetched
