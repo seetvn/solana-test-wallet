@@ -471,6 +471,7 @@ func handleSend(c *gin.Context) {
 	var resp SendResponse
 	resp.Signature = sig.String()
 	c.JSON(http.StatusOK, resp)
+	// - - release lock : end of scope  - -
 }
 
 func handleTransactions(c *gin.Context) {
@@ -691,8 +692,9 @@ func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*
 	// local mutex to protect writes to results slice
 	// var mu sync.Mutex
 
-	// TODO: use different RPC endpoint for history fetching - this one fails after some requests
-	// TODO: add retry logic for rate-limit errors
+	// TODO: add retry logic for concurrent call rate-limit errors
+
+	// separate RPC client for history fetching
 	historyClient := rpc.New("https://solana-devnet.g.alchemy.com/v2/demo")
 
 	// Semaphore to control concurrency (max 10 goroutines at once)
@@ -705,7 +707,7 @@ func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*
 	// Loop through all signatures with index
 	for i, s := range sigs {
 		wg.Add(1)         // Increment counter for this goroutine
-		sem <- struct{}{} // Acquire semaphore slot (blocks if 10 are running)
+		sem <- struct{}{} // Acquire semaphore slot (blocks if 5 are running)
 
 		// Launch goroutine for this signature
 		go func(idx int, sig *rpc.TransactionSignature) {
