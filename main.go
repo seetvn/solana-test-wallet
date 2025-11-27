@@ -696,7 +696,7 @@ func fetchTransactionDetails(ctx context.Context, pub solana.PublicKey, sigs []*
 	historyClient := rpc.New("https://solana-devnet.g.alchemy.com/v2/demo")
 
 	// Semaphore to control concurrency (max 10 goroutines at once)
-	const maxConcurrent = 10 // incrase if needed.
+	const maxConcurrent = 5 // (in/de)crase if needed.
 	sem := make(chan struct{}, maxConcurrent)
 
 	// WaitGroup to wait for all goroutines to complete
